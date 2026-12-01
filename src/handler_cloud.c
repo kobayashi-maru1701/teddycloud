@@ -25,8 +25,8 @@
 
 #include <byteswap.h>
 
-#define TAP_LIVE_READY_BYTES (2U * TONIEFILE_FRAME_SIZE)
-#define TAP_LIVE_READY_WAIT_MS 3000U
+#define TAP_LIVE_READY_BYTES (32U * TONIEFILE_FRAME_SIZE)
+#define TAP_LIVE_READY_WAIT_MS 10000U
 #define TAP_LIVE_READY_POLL_MS 100U
 #define TAP_TARGET_LOCK_COUNT 8U
 #define TAP_TARGET_LOCK_WAIT_MS 30000U
@@ -875,13 +875,18 @@ error_t handleCloudContentExt(HttpConnection *connection, const char_t *uri, con
         tap_param.runtime_files_count = 0;
         osMemset(&tap_param.live_header, 0, sizeof(tap_param.live_header));
 
+        bool_t is_range_resume = (connection->request.Range.start > 0);
+        bool_t has_valid_final_taf = (tap_param.tap->_filepath_resolved != NULL &&
+                                      fsFileExists(tap_param.tap->_filepath_resolved) &&
+                                      toniefile_is_valid(tap_param.tap->_filepath_resolved));
+
         error_t tap_lock_error = tap_target_lock(tap_param.tap->_filepath_resolved);
         bool_t tap_target_locked = (tap_lock_error == NO_ERROR);
         if (tap_lock_error != NO_ERROR)
         {
-            if (!force_tap_regeneration && tap_final_cache_is_current(tap_param.tap))
+            if ((!force_tap_regeneration && tap_final_cache_is_current(tap_param.tap)) || (is_range_resume && has_valid_final_taf))
             {
-                TRACE_INFO("Serve finalized TAP TAF directly from %s after TAP lock timeout\r\n", tap_param.tap->_filepath_resolved);
+                TRACE_INFO("Serve finalized TAP TAF directly from %s after TAP lock timeout (range_resume=%u)\r\n", tap_param.tap->_filepath_resolved, is_range_resume);
                 char *finalFileRel = &tap_param.tap->_filepath_resolved[osStrlen(client_ctx->settings->internal.datadirfull)];
                 error_t response_error = httpExtSendResponseStream(connection, finalFileRel, false);
                 freeTonieInfo(tonieInfo);
@@ -893,9 +898,9 @@ error_t handleCloudContentExt(HttpConnection *connection, const char_t *uri, con
             return tap_lock_error;
         }
 
-        if (!force_tap_regeneration && tap_final_cache_is_current(tap_param.tap))
+        if ((!force_tap_regeneration && tap_final_cache_is_current(tap_param.tap)) || (is_range_resume && has_valid_final_taf))
         {
-            TRACE_INFO("Serve finalized TAP TAF directly from %s\r\n", tap_param.tap->_filepath_resolved);
+            TRACE_INFO("Serve finalized TAP TAF directly from %s (range_resume=%u)\r\n", tap_param.tap->_filepath_resolved, is_range_resume);
             char *finalFileRel = &tap_param.tap->_filepath_resolved[osStrlen(client_ctx->settings->internal.datadirfull)];
             tap_target_unlock(tap_param.tap->_filepath_resolved);
             tap_target_locked = FALSE;
