@@ -38,6 +38,7 @@ static void settings_generate_internal_dirs(settings_t *settings);
 static void settings_changed();
 static error_t settings_save_ovl(bool overlay);
 static error_t settings_load_ovl(bool overlay);
+static void settings_remember_file_time(bool overlay);
 static setting_item_t *settings_get_by_name_id(const char *item, uint8_t settingsId);
 static char *settings_sanitize_box_id(const char *input_id);
 
@@ -163,6 +164,7 @@ static void option_map_init(uint8_t settingsId)
     OPTION_INTERNAL_STRING("commonName", &settings->commonName, "default", "common name of the certificate (for overlays)", LEVEL_NONE)
     OPTION_INTERNAL_STRING("boxName", &settings->boxName, "Toniebox", "Name of the box", LEVEL_NONE)
     OPTION_INTERNAL_STRING("boxModel", &settings->boxModel, "", "Model of the box", LEVEL_NONE)
+    OPTION_INTERNAL_UNSIGNED("boxVersion", &settings->boxVersion, BOX_UNKNOWN, BOX_UNKNOWN, BOX_TB2, "Version (IC) of the box, persisted from the User Agent", LEVEL_NONE)
 
     OPTION_TREE_DESC("log", "Logging", LEVEL_DETAIL)
     OPTION_UNSIGNED("log.level", &settings->log.level, 4, 0, 6, "Loglevel", "0=off - 6=verbose", LEVEL_DETAIL)
@@ -247,6 +249,7 @@ static void option_map_init(uint8_t settingsId)
     OPTION_STRING("core.flex_uid", &settings->core.flex_uid, "", "Flex-Tonie UID", "UID which shall get selected audio files assigned", LEVEL_DETAIL)
     OPTION_UNSIGNED("core.settings_level", &settings->core.settings_level, 1, 1, 3, "Settings level", "1: Basic, 2: Detail, 3: Expert", LEVEL_BASIC)
     OPTION_BOOL("core.tonies_json_auto_update", &settings->core.tonies_json_auto_update, TRUE, "Auto-Update tonies.json", "Auto-Update tonies.json for Tonies information and images.", LEVEL_DETAIL)
+    OPTION_UNSIGNED("core.tonies_json_update_interval", &settings->core.tonies_json_update_interval, 6, 0, 168, "tonies.json update interval", "Hours between checks for a newer tonies.json while Auto-Update is on; 0 checks only at startup. An unchanged tonies.json is not downloaded again.", LEVEL_DETAIL)
     OPTION_BOOL("core.full_taf_validation", &settings->core.full_taf_validation, FALSE, "Full TAF validation", "Validate TAFs by checking the audio length and the SHA1 hash. (may be slow, as file needs to be fully read!)", LEVEL_EXPERT)
     OPTION_BOOL("core.tap_taf_validation", &settings->core.tap_taf_validation, FALSE, "TAP TAF validation", "Validate TAFs of TAPs by checking the audio length and the SHA1 hash. (may be slow, as file needs to be fully read!)", LEVEL_EXPERT)
     OPTION_BOOL("core.track_pos_taf_validation", &settings->core.track_pos_taf_validation, TRUE, "Track position error TAF validation", "Validate TAFs when track position error occurs by checking the audio length and the SHA1 hash. (may be slow, as file needs to be fully read!)", LEVEL_DETAIL)
@@ -629,6 +632,7 @@ settings_t *get_settings_cn(const char *commonName)
                 osFreeMem(key);
 
                 settings_generate_internal_dirs(&Settings_Overlay[i]);
+                settings_load_client_certs_id(i);
                 Settings_Overlay[i].internal.config_used = true;
                 settings_save_ovl(true);
                 mutex_unlock(MUTEX_SETTINGS);
@@ -1010,7 +1014,7 @@ static error_t settings_save_ovl(bool overlay)
         while (option_map[pos].type != TYPE_END)
         {
             setting_item_t *opt = &option_map[pos];
-            if (!opt->internal || !osStrcmp(opt->option_name, "configVersion") || (overlay && (!osStrcmp(opt->option_name, "commonName") || !osStrcmp(opt->option_name, "boxName") || !osStrcmp(opt->option_name, "boxModel"))))
+            if (!opt->internal || !osStrcmp(opt->option_name, "configVersion") || (overlay && (!osStrcmp(opt->option_name, "commonName") || !osStrcmp(opt->option_name, "boxName") || !osStrcmp(opt->option_name, "boxModel") || !osStrcmp(opt->option_name, "boxVersion"))))
             {
                 char *overlayPrefix;
                 if (overlay)
@@ -1063,6 +1067,7 @@ static error_t settings_save_ovl(bool overlay)
         }
     }
     fsCloseFile(file);
+    settings_remember_file_time(overlay);
     Settings_Overlay[0].internal.config_changed = false;
 
     return NO_ERROR;
@@ -1348,9 +1353,18 @@ static error_t settings_load_ovl(bool overlay)
         }
         Settings_Overlay[0].internal.config_changed = false;
     }
+    settings_remember_file_time(overlay);
 
+    return NO_ERROR;
+}
+
+/* settings_loop reloads a config file whose time differs from the one remembered here. A file this
+   server wrote itself must not count as changed: the reload resets every overlay and drops their
+   internal values. */
+static void settings_remember_file_time(bool overlay)
+{
     FsFileStat stat;
-    if (fsGetFileStat(config_path, &stat) == NO_ERROR)
+    if (fsGetFileStat(!overlay ? config_file_path : config_overlay_file_path, &stat) == NO_ERROR)
     {
         if (overlay)
         {
@@ -1361,8 +1375,6 @@ static error_t settings_load_ovl(bool overlay)
             settings_last_load = stat.modified;
         }
     }
-
-    return NO_ERROR;
 }
 
 uint16_t settings_get_size()
@@ -1818,21 +1830,21 @@ void settings_loop()
 {
     FsFileStat stat;
     settings_free_parked(false);
-    if (fsGetFileStat(config_file_path, &stat) == NO_ERROR)
+    /* Under the lock: settings_save holds it from writing a file until its new time is remembered,
+       so a file in the middle of being saved does not look changed. */
+    mutex_lock(MUTEX_SETTINGS);
+    bool changed = fsGetFileStat(config_file_path, &stat) == NO_ERROR && compareDateTime(&stat.modified, &settings_last_load);
+    bool changed_ovl = fsGetFileStat(config_overlay_file_path, &stat) == NO_ERROR && compareDateTime(&stat.modified, &settings_last_load_ovl);
+    mutex_unlock(MUTEX_SETTINGS);
+    if (changed)
     {
-        if (compareDateTime(&stat.modified, &settings_last_load))
-        {
-            TRACE_INFO("Settings file changed. Reloading.\r\n");
-            settings_load();
-        }
+        TRACE_INFO("Settings file changed. Reloading.\r\n");
+        settings_load();
     }
-    if (fsGetFileStat(config_overlay_file_path, &stat) == NO_ERROR)
+    else if (changed_ovl)
     {
-        if (compareDateTime(&stat.modified, &settings_last_load_ovl))
-        {
-            TRACE_INFO("Overlay settings file changed. Reloading.\r\n");
-            settings_load();
-        }
+        TRACE_INFO("Overlay settings file changed. Reloading.\r\n");
+        settings_load();
     }
 }
 
@@ -1874,7 +1886,7 @@ bool settings_set_by_string_id(const char *item, const char *value, uint8_t sett
     if (opt == NULL)
     {
         TRACE_ERROR("Settings: %s not found\r\n", item);
-        return ERROR_NOT_FOUND;
+        return false;
     }
     else if (opt)
     {

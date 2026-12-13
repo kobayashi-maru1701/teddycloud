@@ -15,6 +15,7 @@
 #include "debug.h"                // for TRACE_DEBUG, TRACE_ERROR, TRACE_INFO
 #include "error.h"                // for NO_ERROR, error2text, ERROR_FAILURE
 #include "fs_port_posix.h"        // for fsDirExists
+#include "fs_ext.h"
 #include "handler_api.h"          // for handleApiAssignUnknown, handleApiA...
 #include "handler_cloud.h"        // for handleCloudClaim, handleCloudConte...
 #include "handler_reverse.h"      // for handleReverse
@@ -524,6 +525,15 @@ error_t httpServerRequestCallback(HttpConnection *connection, const char_t *uri,
                     TRACE_INFO("Box generation set %d to %d\r\n", client_ctx->settings->toniebox.boxGeneration, boxGen);
                     settings_set_unsigned_id("toniebox.boxGeneration", boxGen, client_ctx->settings->internal.overlayNumber);
                 }
+
+                settings_box_type boxIC = firmware_info->boxIC;
+                if (boxIC != BOX_UNKNOWN && client_ctx->settings->boxVersion != boxIC && client_ctx->settings->internal.overlayNumber > 0)
+                {
+                    // persist the hardware in the overlay, so it is known before the box connects again
+                    TRACE_INFO("Box version set %d to %d\r\n", client_ctx->settings->boxVersion, boxIC);
+                    settings_set_unsigned_id("boxVersion", boxIC, client_ctx->settings->internal.overlayNumber);
+                    settings_save();
+                }
             }
         }
     }
@@ -541,17 +551,24 @@ error_t httpServerRequestCallback(HttpConnection *connection, const char_t *uri,
     {
         bool handled = false;
 
-        checkSecMitHandlers(connection, uri, connection->request.queryString, client_ctx);
-        if (isSecMitIncident(connection) && get_settings()->security_mit.lockAccess)
+        bool protectedBoxApi = httpExtIsHttps(connection) && connection->private.api_access_only && client_ctx->settings->core.boxCertAuth;
+        if (protectedBoxApi && !connection->private.authenticated)
         {
-            error = handleSecMitLock(connection, uri, connection->request.queryString, client_ctx);
+            // A public box-API probe must not be able to lock out enrolled boxes.
+            error = httpServerUriUnauthorizedCallback(connection, uri);
             break;
         }
 
-        if (httpExtIsHttps(connection) && client_ctx->settings->core.boxCertAuth && connection->private.api_access_only && !connection->private.authenticated)
+        // Automated exposure detection protects the web interface, not the separate
+        // certificate-authenticated box API. Keep the explicit manual hard lock.
+        if (!protectedBoxApi || get_settings()->security_mit.hardLock)
         {
-            error = httpServerUriUnauthorizedCallback(connection, uri);
-            break;
+            checkSecMitHandlers(connection, uri, connection->request.queryString, client_ctx);
+            if (isSecMitIncident(connection) && get_settings()->security_mit.lockAccess)
+            {
+                error = handleSecMitLock(connection, uri, connection->request.queryString, client_ctx);
+                break;
+            }
         }
 
         if (!connection->private.api_access_only && !osStrcasecmp(connection->request.method, "OPTIONS"))
@@ -605,6 +622,30 @@ error_t httpServerRequestCallback(HttpConnection *connection, const char_t *uri,
             if (!strncmp(uri, "/web", 4) && (uri[4] == '\0' || uri[strlen(uri) - 1] == '/' || !strchr(uri, '.')))
             {
                 uri = "/web/index.html";
+            }
+
+            if (!strcmp(uri, "/web/index.html"))
+            {
+                char *tc_file = custom_asprintf("%s/web_version.json", client_ctx->settings->internal.basedirfull);
+                if (fsFileExists(tc_file))
+                {
+                    char *web_file = custom_asprintf("%s/web/web_version.json", client_ctx->settings->internal.wwwdirfull);
+                    bool mismatch = !fsFileExists(web_file) || (fsCompareFiles(tc_file, web_file, NULL) != NO_ERROR);
+                    if (mismatch && (fsFileContains(web_file, "DEVELOPMENT MODE") || fsFileContains(tc_file, "DEVELOPMENT MODE")))
+                    {
+                        mismatch = false;
+                    }
+                    osFreeMem(web_file);
+                    osFreeMem(tc_file);
+                    if (mismatch)
+                    {
+                        return httpSendErrorResponse(connection, 500, "Broken installation, frontend+backend not on the same version. (Most likely a Proxmox Helper Script update bug, please ask the CREATOR of the script to fix it.)");
+                    }
+                }
+                else
+                {
+                    osFreeMem(tc_file);
+                }
             }
 
             char_t *newUri = custom_asprintf("%s%s", client_ctx->settings->core.wwwdir, uri);
@@ -1004,6 +1045,7 @@ void server_init(bool test)
         tonies_update();
         tonieboxes_update();
     }
+    tonies_startUpdateTask();
 
     systime_t last = osGetSystemTime();
     size_t openWebConnectionsLast = 0;
@@ -1024,27 +1066,11 @@ void server_init(bool test)
         size_t openConnections = 0;
         for (size_t i = 0; i < APP_HTTP_MAX_CONNECTIONS; i++)
         {
-            HttpConnection *conn = &httpsWebConnections[i];
-            if (!conn->running)
+            /* a browser, also when it asks for a box: it says nothing about the boxes */
+            if (httpsWebConnections[i].running)
             {
-                continue;
+                openConnections++;
             }
-            openConnections++;
-            mutex_lock(MUTEX_CLIENT_CTX);
-            client_ctx_t *client_ctx = &conn->private.client_ctx;
-            if (client_ctx->settings == NULL)
-            {
-                mutex_unlock(MUTEX_CLIENT_CTX);
-                continue;
-            }
-            settings_internal_t *internal = &client_ctx->settings->internal;
-            if (internal->config_used)
-            {
-                time_t curr_time = time(NULL);
-                internal->online = true;
-                internal->last_connection = curr_time;
-            }
-            mutex_unlock(MUTEX_CLIENT_CTX);
         }
         if (openConnections != openWebConnectionsLast)
         {
@@ -1068,7 +1094,8 @@ void server_init(bool test)
                 continue;
             }
             settings_internal_t *internal = &client_ctx->settings->internal;
-            if (internal->config_used)
+            /* only a box's own settings: the server's are copied into every box when they are loaded */
+            if (internal->config_used && internal->overlayNumber > 0)
             {
                 time_t curr_time = time(NULL);
                 internal->online = true;
@@ -1099,6 +1126,7 @@ void server_init(bool test)
         }
     }
     mqtt_server_deinit();
+    tonies_waitForUpdate();
     tonies_deinit();
     cache_deinit();
     mutex_manager_deinit();

@@ -122,7 +122,7 @@ web_version:=vX.X.X
 CFLAGS_VERSION+=-DWEB_GIT_IS_DIRTY=${web_gitDirty} -DWEB_GIT_DATETIME=\"${web_gitDateTime}\" -DWEB_RAW_DATETIME=\"${web_rawDateTime}\" -DWEB_GIT_SHORT_SHA=\"${web_gitShortSha}\" -DWEB_GIT_SHA=\"${web_gitSha}\" -DWEB_GIT_TAG=\"${web_gitTag}\"
 ifeq ($(web_gitTagPrefix),tcw)
 	web_version:=$(subst ${web_gitTagPrefix}_,,${web_gitTag})
-	CFLAGS_VERSION+=-Dweb_VERSION=\"${web_version}\"
+	CFLAGS_VERSION+=-DWEB_VERSION=\"${web_version}\"
 endif
 
 ifeq ($(OS),Windows_NT)
@@ -465,7 +465,14 @@ $(PROTO_GEN_DIR)/$(PROTO_DIR)/%.pb-c.c $(PROTO_GEN_DIR)/$(PROTO_DIR)/%.pb-c.h: $
 
 SOURCES += $(PROTO_C_FILES)
 HEADERS += $(PROTO_H_FILES)
-CLEAN_FILES += $(PROTO_C_FILES) $(PROTO_H_FILES)
+# Do not add PROTO_C_FILES/PROTO_H_FILES to CLEAN_FILES because they are tracked in git;
+# deleting them in 'make clean' causes git diff to report the repo as dirty during preinstall/build.
+
+.PHONY: proto
+proto:
+	$(QUIET)$(ECHO) '[${GREEN}PROTO${NC} ] Regenerating protobuf files...'
+	$(QUIET)$(RM) $(PROTO_C_FILES) $(PROTO_H_FILES)
+	$(QUIET)$(MAKE) --no-print-directory $(PROTO_C_FILES) $(PROTO_H_FILES)
 
 
 OBJECTS = $(foreach C,$(SOURCES),$(addprefix $(OBJ_DIR)/,$(C:.c=$(OBJ_EXT))))
@@ -582,6 +589,9 @@ endif
 # MSVC has no weak symbols, so rename the Cyclone variants in their own object only.
 $(OBJ_DIR)/cyclone/cyclone_ssl/tls/tls_certificate$(OBJ_EXT): CFLAGS += -DtlsParseCertificateList=tlsParseCertificateList_override
 $(OBJ_DIR)/cyclone/cyclone_crypto/mpi/mpi$(OBJ_EXT): CFLAGS += -DmpiCheckProbablePrime=mpiCheckProbablePrime_upstream
+# src/platform/platform_linux.c creates tasks detached (rebuilt with the Makefile, else an old object clashes)
+$(OBJ_DIR)/src/cyclone/common/os_port_posix$(OBJ_EXT): CFLAGS += -DosCreateTask=osCreateTask_upstream
+$(OBJ_DIR)/src/cyclone/common/os_port_posix$(OBJ_EXT): $(THIS_MAKEFILE)
 ifneq ($(PLATFORM),windows)
 # was #pragma GCC optimize("O3") in the patched mpi.c
 $(OBJ_DIR)/cyclone/cyclone_crypto/mpi/mpi$(OBJ_EXT): CFLAGS += -O3
@@ -695,6 +705,7 @@ preinstall: $(INSTALL_DIR)/ $(PREINSTALL_DIR)/
 	$(QUIET)$(ECHO) '[ ${GREEN}PRE${NC}  ] Preinstall'
 	$(QUIET)$(CP) $(BIN_DIR)/* $(PREINSTALL_DIR)/
 	$(QUIET)$(CP_R) $(subst /,$(SEP),$(CONTRIB_DIR)/*) $(subst /,$(SEP),$(PREINSTALL_DIR)/)
+	$(QUIET)$(CP) $(CONTRIB_DIR)/$(WEB_DIR)/web_version.json $(PREINSTALL_DIR)/web_version.json
 	$(QUIET)cd $(PREINSTALL_DIR)/ \
 		&& find . -name ".gitkeep" -type f -delete \
 		&& cd -
@@ -816,12 +827,14 @@ dev-sandbox-restart: dev-sandbox-down
 	fi
 
 TEST_C_SRC := $(wildcard tests/c/*.c)
+TEST_C_CFLAGS := -I include -I src/cyclone/common -I src/cyclone/cyclone_tcp -I cyclone/common -I cyclone/cyclone_tcp -I cyclone/cyclone_ssl -I cyclone/cyclone_ssl/tls -I cyclone/cyclone_ssl/tls13 -I cyclone/cyclone_crypto -D GPL_LICENSE_TERMS_ACCEPTED -pthread -ffunction-sections
 
 .PHONY: test_c
 test_c:
 	$(QUIET)$(ECHO) "[ ${CYAN}TEST${NC} ] Build and run C unit tests"
 	$(QUIET)mkdir -p $(BIN_DIR)
-	$(QUIET)$(CC) -I include -I src/cyclone/common -I src/cyclone/cyclone_tcp -I cyclone/common -I cyclone/cyclone_tcp -I cyclone/cyclone_ssl -I cyclone/cyclone_ssl/tls -I cyclone/cyclone_ssl/tls13 -I cyclone/cyclone_crypto -D GPL_LICENSE_TERMS_ACCEPTED -pthread -ffunction-sections -Wl,--gc-sections -o $(BIN_DIR)/test_c $(TEST_C_SRC) $(SRC_DIR)/os_ext.c $(SRC_DIR)/str_ext.c $(SRC_DIR)/fs_ext.c $(SRC_DIR)/esp32_port.c $(SRC_DIR)/platform/platform_linux.c $(SRC_DIR)/cyclone/common/os_port_posix.c $(SRC_DIR)/box_cert.c $(SRC_DIR)/zip_writer.c $(SRC_DIR)/error_text.c $(SRC_DIR)/range_ext.c
+	$(QUIET)$(CC) $(TEST_C_CFLAGS) -DosCreateTask=osCreateTask_upstream -c -o $(BIN_DIR)/test_c_os_port_posix.o $(SRC_DIR)/cyclone/common/os_port_posix.c
+	$(QUIET)$(CC) $(TEST_C_CFLAGS) -Wl,--gc-sections -o $(BIN_DIR)/test_c $(TEST_C_SRC) $(SRC_DIR)/os_ext.c $(SRC_DIR)/str_ext.c $(SRC_DIR)/fs_ext.c $(SRC_DIR)/esp32_port.c $(SRC_DIR)/platform/platform_linux.c $(BIN_DIR)/test_c_os_port_posix.o $(SRC_DIR)/box_cert.c $(SRC_DIR)/zip_writer.c $(SRC_DIR)/error_text.c $(SRC_DIR)/range_ext.c
 	$(QUIET)$(BIN_DIR)/test_c
 
 .PHONY: test
